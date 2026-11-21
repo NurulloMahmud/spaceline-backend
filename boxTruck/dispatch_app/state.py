@@ -92,6 +92,50 @@ def drop(*dsids: Any) -> None:
         run_in_background(delete_with_retry, *dsids)
 
 
+# --- Quiet links (Dev console) -------------------------------------------------
+
+# A developer made a link code for this user in the Dev console: the link that
+# follows sends the user no "BTM Dispatch linked" email. Five minutes covers the
+# two minute code plus a slow scan; the user's own code clears it.
+QUIET_PREFIX = "dispatch:quietlink:"
+QUIET_SECONDS = 5 * 60
+
+
+def quiet_key(user_id: Any) -> str:
+    return f"{QUIET_PREFIX}{user_id}"
+
+
+def mark_quiet_link(user_id: Any, by_user_id: Any) -> bool:
+    """The user's next link is a developer's test link. False when Redis failed."""
+    try:
+        get_client().set(quiet_key(user_id), str(by_user_id), ex=QUIET_SECONDS)
+        return True
+    except Exception as exc:  # noqa: BLE001 - never break the caller
+        logger.error("dispatch redis set %s failed: %s", quiet_key(user_id), exc)
+        return False
+
+
+def clear_quiet_link(user_id: Any) -> None:
+    try:
+        get_client().delete(quiet_key(user_id))
+    except Exception as exc:  # noqa: BLE001 - never break the caller
+        logger.error("dispatch redis delete %s failed: %s", quiet_key(user_id), exc)
+
+
+def take_quiet_link(user_id: Any) -> str | None:
+    """The developer's id when the user's link was made from the Dev console, once.
+    None (so the email goes out) when there is no mark or Redis failed."""
+    try:
+        client = get_client()
+        by = client.get(quiet_key(user_id))
+        if by is not None:
+            client.delete(quiet_key(user_id))
+        return by
+    except Exception as exc:  # noqa: BLE001 - the email is the safe side
+        logger.error("dispatch redis read %s failed: %s", quiet_key(user_id), exc)
+        return None
+
+
 def get_state(dsid: Any) -> str | None:
     """For tests and the README's checks: the stored value, or None."""
     return get_client().get(key(dsid))

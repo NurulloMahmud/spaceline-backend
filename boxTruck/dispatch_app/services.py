@@ -123,7 +123,7 @@ def create_device(
         dsid = device.id
         transaction.on_commit(lambda: state.set_state(dsid, True))
         if not same_workspace:
-            after_commit(send_link_email, user.email, device.device_label or device.platform, device.created_at)
+            after_commit(link_email, user.id, user.email, device.device_label or device.platform, device.created_at)
     return device, token
 
 
@@ -210,6 +210,15 @@ def send_link_email(email: str, device_label: str, linked_at: Any) -> None:
         )
     except Exception as exc:  # noqa: BLE001 - the link stands either way
         logger.warning("dispatch link email not sent: %s", exc)
+
+
+def link_email(user_id: int, email: str, device_label: str, linked_at: Any) -> None:
+    """The link email, unless a developer made the code in the Dev console to test the app."""
+    by = state.take_quiet_link(user_id)
+    if by is not None:
+        logger.info("dispatch: user %s linked from the Dev console by user %s, no email", user_id, by)
+        return
+    send_link_email(email, device_label, linked_at)
 
 
 # --- Calls to the hub, fire and forget ---------------------------------------

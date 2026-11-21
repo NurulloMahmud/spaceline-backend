@@ -594,6 +594,157 @@ class WebEndpointTests(DispatchBase):
         self.assertEqual(device.revoked_reason, "unlinked")
 
 
+CODE_REPLY = {"code": "K7M2QX", "qr_text": "https://drivers.boxtruckmanage.com/link/K7M2QX", "expires_at": "2026-11-21T10:02:00Z"}
+
+
+@override_settings(**HUB)
+class DevConsoleTests(DispatchBase):
+    """Dev console: a developer links the app as any user, with no link email to that user."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.developer = CustomUser.objects.create_user(
+            username="nuri", password="x", is_active=True, first_name="Nuri",
+            department=Department.objects.create(name="Developer"),
+        )
+        self.auth(self.web_token(self.developer))
+        self.hub.replies["/t/v1/dispatch/link-codes"] = FakeResponse(201, CODE_REPLY)
+
+    def hub_link(self, user: CustomUser) -> Any:
+        """The hub's device call after the phone scanned (another app account than any before)."""
+        payload = {"btm_user_id": user.id, "hub_workspace_id": 41, "platform": "ios", "device_label": "Dev iPhone"}
+        with self.captureOnCommitCallbacks(execute=True):
+            return APIClient().post("/api/dispatch-app/devices/", payload, format="json", **HUB_HEADERS)
+
+    def test_developers_only(self) -> None:
+        self.auth(self.web_token(self.user))
+        for method, path in (
+            ("get", "users/"),
+            ("post", "link-code/"),
+            ("delete", "link-code/"),
+            ("get", "device/"),
+            ("delete", "device/"),
+        ):
+            reply = getattr(self.client, method)(f"/api/dispatch-app/dev/{path}?user_id={self.other.id}")
+            self.assertEqual(reply.status_code, 403, path)
+        self.client.credentials()
+        self.assertEqual(self.client.get("/api/dispatch-app/dev/users/").status_code, 401)
+        self.assertEqual(self.hub.calls, [])
+
+    def test_phone_tokens_are_refused(self) -> None:
+        device, _ = self.link(self.developer)
+        self.auth(self.phone_token(device))
+        for reply in (
+            self.client.get("/api/dispatch-app/dev/users/"),
+            self.client.post("/api/dispatch-app/dev/link-code/", {"user_id": self.user.id}, format="json"),
+            self.client.delete(f"/api/dispatch-app/dev/device/?user_id={self.user.id}"),
+        ):
+            self.assertEqual((reply.status_code, reply.data["code"]), (403, "phone_token"))
+        self.assertEqual(self.hub.calls, [])
+
+    def test_users_with_their_phones(self) -> None:
+        self.link(self.user)
+        CustomUser.objects.filter(pk=self.other.pk).update(is_active=False)
+        reply = self.client.get("/api/dispatch-app/dev/users/")
+        self.assertEqual(reply.status_code, 200)
+        self.assertTrue(reply.data["hub"])
+        users = reply.data["users"]
+        # Active users first, then by name.
+        self.assertEqual([u["username"] for u in users], ["dana", "nuri", "omar"])
+        dana = users[0]
+        self.assertEqual(
+            set(dana), {"id", "username", "first_name", "last_name", "email", "department", "is_active", "device"}
+        )
+        self.assertEqual((dana["department"], dana["is_active"]), ("Dispatch", True))
+        self.assertEqual((dana["device"]["platform"], dana["device"]["device_label"]), ("ios", "iPhone 15"))
+        self.assertIsNone(users[1]["device"])
+        self.assertFalse(users[2]["is_active"])
+        with override_settings(DRIVER_HUB_TOKEN=""):
+            self.assertFalse(self.client.get("/api/dispatch-app/dev/users/").data["hub"])
+
+    def test_link_code_for_any_user(self) -> None:
+        reply = self.client.post("/api/dispatch-app/dev/link-code/", {"user_id": self.user.id}, format="json")
+        self.assertEqual(reply.status_code, 201)
+        self.assertIn("created_at", reply.data)
+        self.assertEqual(reply.data["code"], "K7M2QX")
+        self.assertEqual(
+            self.hub.calls,
+            [("POST", "/t/v1/dispatch/link-codes", {"btm_user_id": self.user.id, "first_name": "Dana", "last_name": "Moss", "email": "dana@example.com", "active": True})],
+        )
+        self.assertEqual(self.redis.get(f"dispatch:quietlink:{self.user.id}"), str(self.developer.id))
+        self.assertEqual(self.redis.ttls[f"dispatch:quietlink:{self.user.id}"], 300)
+
+    def test_dev_link_sends_no_email_and_only_once(self) -> None:
+        from django.core import mail
+
+        self.client.post("/api/dispatch-app/dev/link-code/", {"user_id": self.user.id}, format="json")
+        self.assertEqual(self.hub_link(self.user).status_code, 201)
+        self.assertEqual(mail.outbox, [])
+        self.assertIsNone(self.redis.get(f"dispatch:quietlink:{self.user.id}"))
+        # The next real link (another app account) emails the user again.
+        payload = {"btm_user_id": self.user.id, "hub_workspace_id": 42, "platform": "ios", "device_label": "iPhone 15"}
+        with self.captureOnCommitCallbacks(execute=True):
+            APIClient().post("/api/dispatch-app/devices/", payload, format="json", **HUB_HEADERS)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_users_own_code_clears_the_quiet_mark(self) -> None:
+        from django.core import mail
+
+        self.client.post("/api/dispatch-app/dev/link-code/", {"user_id": self.user.id}, format="json")
+        self.auth(self.web_token(self.user))
+        self.assertEqual(self.client.post("/api/dispatch-app/link-code/").status_code, 201)
+        self.hub_link(self.user)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_link_code_errors(self) -> None:
+        for body in ({}, {"user_id": "x"}, {"user_id": 999999}):
+            reply = self.client.post("/api/dispatch-app/dev/link-code/", body, format="json")
+            self.assertEqual((reply.status_code, reply.data["code"]), (404, "user_not_found"), body)
+        self.hub.replies["/t/v1/dispatch/link-codes"] = FakeResponse(409, {"error": "inactive", "code": "user_inactive"})
+        reply = self.client.post("/api/dispatch-app/dev/link-code/", {"user_id": self.other.id}, format="json")
+        self.assertEqual((reply.status_code, reply.data["code"]), (409, "user_inactive"))
+        self.assertEqual(reply.data["error"], "This user is turned off.")
+        # A failed code leaves no quiet mark behind.
+        self.assertIsNone(self.redis.get(f"dispatch:quietlink:{self.other.id}"))
+        with override_settings(DRIVER_HUB_TOKEN=""):
+            reply = self.client.post("/api/dispatch-app/dev/link-code/", {"user_id": self.user.id}, format="json")
+        self.assertEqual((reply.status_code, reply.data["code"]), (503, "hub_not_configured"))
+        self.assertIsNone(self.redis.get(f"dispatch:quietlink:{self.user.id}"))
+
+    def test_cancel_code(self) -> None:
+        self.client.post("/api/dispatch-app/dev/link-code/", {"user_id": self.user.id}, format="json")
+        self.hub.calls.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            reply = self.client.delete(f"/api/dispatch-app/dev/link-code/?user_id={self.user.id}")
+        self.assertEqual((reply.status_code, reply.data), (200, {"ok": True}))
+        self.assertEqual(self.hub.calls, [("POST", "/t/v1/dispatch/link-codes/cancel", {"btm_user_id": self.user.id})])
+        self.assertIsNone(self.redis.get(f"dispatch:quietlink:{self.user.id}"))
+
+    def test_device_and_unlink(self) -> None:
+        url = f"/api/dispatch-app/dev/device/?user_id={self.user.id}"
+        self.assertEqual(self.client.get(url).data, {"device": None})
+        device, _ = self.link(self.user)
+        self.assertEqual(self.client.get(url).data["device"]["device_label"], "iPhone 15")
+        with self.captureOnCommitCallbacks(execute=True):
+            reply = self.client.delete(url)
+        self.assertEqual((reply.status_code, reply.data), (200, {"ok": True}))
+        device.refresh_from_db()
+        self.assertEqual(device.revoked_reason, "unlinked")
+        self.assertIsNone(self.redis.get(f"dispatch:dsid:{device.id}"))
+        self.assertEqual(self.hub.calls, [("POST", "/t/v1/dispatch/unlink", {"btm_user_id": self.user.id})])
+        self.assertEqual(self.client.get(url).data, {"device": None})
+        self.assertEqual(self.client.get("/api/dispatch-app/dev/device/?user_id=999999").status_code, 404)
+
+    def test_redis_down_still_makes_a_code_and_emails(self) -> None:
+        from django.core import mail
+
+        with mock.patch.object(state, "_client", BrokenRedis()):
+            reply = self.client.post("/api/dispatch-app/dev/link-code/", {"user_id": self.user.id}, format="json")
+            self.assertEqual(reply.status_code, 201)
+            self.hub_link(self.user)
+        self.assertEqual(len(mail.outbox), 1)
+
+
 @override_settings(**HUB)
 class UserChangeTests(DispatchBase):
     def test_deactivate_and_reactivate(self) -> None:

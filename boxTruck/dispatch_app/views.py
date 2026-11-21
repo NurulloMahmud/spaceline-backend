@@ -1,6 +1,7 @@
 """BTM Dispatch endpoints (SPEC-1.0 sections 4 to 6).
 
 Web (normal JWT): link-code/, device/.
+Dev console (developers): dev/users/, dev/link-code/, dev/device/.
 Hub (X-Hub-Token): devices/, session/, devices/revoke/.
 Email agent (X-Internal-Secret): internal/notify/.
 Errors are {"error": ..., "code": ...} like the hub's own.
@@ -10,6 +11,7 @@ import logging
 import uuid
 from typing import Any
 
+from django.contrib.auth import get_user_model
 from django.utils import timezone
 from rest_framework import status, views
 from rest_framework.permissions import IsAuthenticated
@@ -18,9 +20,9 @@ from rest_framework.response import Response
 
 from hub.permissions import IsHubService
 from hub.services import driver_hub
-from users.permissions import IsInternalService
+from users.permissions import IsDeveloper, IsInternalService
 
-from . import services
+from . import services, state
 from .mailbox import mailbox_for
 from .models import DispatchDevice
 
@@ -77,42 +79,60 @@ class LinkCodeView(views.APIView):
         refused = phone_token_refused(request)
         if refused:
             return refused
-        # Django's clock, so the web compares it with linked_at from the same clock.
-        created_at = timezone.now().strftime("%Y-%m-%dT%H:%M:%SZ")
-        if not driver_hub.configured():
-            return error(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                "hub_not_configured",
-                "BTM Dispatch is not set up for this company.",
-            )
-        user = request.user
-        try:
-            reply = driver_hub.dispatch_link_code(
-                btm_user_id=user.id,
-                first_name=user.first_name,
-                last_name=user.last_name,
-                email=user.email,
-                active=user.is_active,
-            )
-        except driver_hub.DriverHubError as exc:
-            if exc.status_code == 409 and exc.code == "user_inactive":
-                return error(status.HTTP_409_CONFLICT, "user_inactive", "Your account is turned off.")
-            logger.warning("dispatch link code for user %s failed: %s", user.id, exc)
-            return error(
-                status.HTTP_502_BAD_GATEWAY,
-                "hub_unreachable",
-                "Could not reach BTM Dispatch. Try again.",
-            )
-        reply = reply if isinstance(reply, dict) else {}
-        return Response(
-            {
-                "code": reply.get("code"),
-                "qr_text": reply.get("qr_text"),
-                "expires_at": reply.get("expires_at"),
-                "created_at": created_at,
-            },
-            status=status.HTTP_201_CREATED,
+        # The user's own link always gets the link email, even right after a
+        # developer made a test code for them.
+        state.clear_quiet_link(request.user.id)
+        return link_code_reply(request.user, "Your account is turned off.")
+
+
+def link_code_reply(user: Any, inactive_message: str) -> Response:
+    """Ask the hub for a 2 minute code for `user`: 201 {code, qr_text, expires_at, created_at}."""
+    # Django's clock, so the web compares it with linked_at from the same clock.
+    created_at = timezone.now().strftime("%Y-%m-%dT%H:%M:%SZ")
+    if not driver_hub.configured():
+        return error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "hub_not_configured",
+            "BTM Dispatch is not set up for this company.",
         )
+    try:
+        reply = driver_hub.dispatch_link_code(
+            btm_user_id=user.id,
+            first_name=user.first_name,
+            last_name=user.last_name,
+            email=user.email,
+            active=user.is_active,
+        )
+    except driver_hub.DriverHubError as exc:
+        if exc.status_code == 409 and exc.code == "user_inactive":
+            return error(status.HTTP_409_CONFLICT, "user_inactive", inactive_message)
+        logger.warning("dispatch link code for user %s failed: %s", user.id, exc)
+        return error(
+            status.HTTP_502_BAD_GATEWAY,
+            "hub_unreachable",
+            "Could not reach BTM Dispatch. Try again.",
+        )
+    reply = reply if isinstance(reply, dict) else {}
+    return Response(
+        {
+            "code": reply.get("code"),
+            "qr_text": reply.get("qr_text"),
+            "expires_at": reply.get("expires_at"),
+            "created_at": created_at,
+        },
+        status=status.HTTP_201_CREATED,
+    )
+
+
+def device_dict(device: DispatchDevice | None) -> dict[str, Any] | None:
+    if device is None:
+        return None
+    return {
+        "platform": device.platform,
+        "device_label": device.device_label,
+        "linked_at": device.created_at,
+        "last_seen_at": device.last_seen_at,
+    }
 
 
 class DeviceView(views.APIView):
@@ -127,18 +147,7 @@ class DeviceView(views.APIView):
         device = DispatchDevice.objects.filter(
             user=request.user, revoked_at__isnull=True
         ).first()
-        if device is None:
-            return Response({"device": None})
-        return Response(
-            {
-                "device": {
-                    "platform": device.platform,
-                    "device_label": device.device_label,
-                    "linked_at": device.created_at,
-                    "last_seen_at": device.last_seen_at,
-                }
-            }
-        )
+        return Response({"device": device_dict(device)})
 
     def delete(self, request: Request) -> Response:
         refused = phone_token_refused(request)
@@ -150,6 +159,123 @@ class DeviceView(views.APIView):
         # In the background: the phone is cut off already, and its next session
         # call drops the workspace even if the hub misses this.
         services.unlink_on_hub(user_id)
+        return Response({"ok": True})
+
+
+# --- Dev console ------------------------------------------------------------------
+#
+# A developer links the app as any user to test it: the same hub code as the
+# user's own Profile card, but no link email goes to the user (state.mark_quiet_link).
+
+
+class DevView(views.APIView):
+    permission_classes = [IsDeveloper]
+
+    def initial(self, request: Request, *args: Any, **kwargs: Any) -> None:
+        super().initial(request, *args, **kwargs)
+        self.refused = phone_token_refused(request)
+
+    def target(self, request: Request) -> Any:
+        """The user named by user_id in the body or the query string, or None."""
+        user_id = _int(_body(request).get("user_id") or request.query_params.get("user_id"))
+        if user_id is None:
+            return None
+        return get_user_model().objects.filter(pk=user_id).first()
+
+
+def no_user() -> Response:
+    return error(status.HTTP_404_NOT_FOUND, "user_not_found", "No such user.")
+
+
+class DevUsersView(DevView):
+    """GET /api/dispatch-app/dev/users/: every user with the phone linked to them.
+
+    {hub: bool, users: [{id, username, first_name, last_name, email, department,
+    is_active, device: null | {platform, device_label, linked_at, last_seen_at}}]}
+    """
+
+    def get(self, request: Request) -> Response:
+        if self.refused:
+            return self.refused
+        users = (
+            get_user_model()
+            .objects.select_related("department")
+            .order_by("-is_active", "first_name", "last_name", "username")
+        )
+        devices = {
+            d.user_id: d
+            for d in DispatchDevice.objects.filter(revoked_at__isnull=True, user__isnull=False)
+        }
+        rows = [
+            {
+                "id": u.id,
+                "username": u.username,
+                "first_name": u.first_name,
+                "last_name": u.last_name,
+                "email": u.email,
+                "department": u.department.name if u.department else None,
+                "is_active": u.is_active,
+                "device": device_dict(devices.get(u.id)),
+            }
+            for u in users
+        ]
+        return Response({"hub": driver_hub.configured(), "users": rows})
+
+
+class DevLinkCodeView(DevView):
+    """POST /api/dispatch-app/dev/link-code/ {user_id}: a code to link the app as that user.
+
+    DELETE ?user_id=: the dialog closed; the user's unused codes die.
+    """
+
+    def post(self, request: Request) -> Response:
+        if self.refused:
+            return self.refused
+        user = self.target(request)
+        if user is None:
+            return no_user()
+        state.mark_quiet_link(user.id, request.user.id)
+        logger.info("dispatch: user %s made a Dev console link code for user %s", request.user.id, user.id)
+        reply = link_code_reply(user, "This user is turned off.")
+        if reply.status_code != status.HTTP_201_CREATED:
+            state.clear_quiet_link(user.id)
+        return reply
+
+    def delete(self, request: Request) -> Response:
+        if self.refused:
+            return self.refused
+        user = self.target(request)
+        if user is None:
+            return no_user()
+        services.cancel_codes_on_hub(user.id)
+        state.clear_quiet_link(user.id)
+        return Response({"ok": True})
+
+
+class DevDeviceView(DevView):
+    """GET /api/dispatch-app/dev/device/?user_id=: that user's linked phone, or null.
+
+    DELETE ?user_id=: unlink it, like the user's own Unlink.
+    """
+
+    def get(self, request: Request) -> Response:
+        if self.refused:
+            return self.refused
+        user = self.target(request)
+        if user is None:
+            return no_user()
+        device = DispatchDevice.objects.filter(user=user, revoked_at__isnull=True).first()
+        return Response({"device": device_dict(device)})
+
+    def delete(self, request: Request) -> Response:
+        if self.refused:
+            return self.refused
+        user = self.target(request)
+        if user is None:
+            return no_user()
+        services.revoke_user(user.id, DispatchDevice.UNLINKED)
+        services.unlink_on_hub(user.id)
+        logger.info("dispatch: user %s unlinked user %s from the Dev console", request.user.id, user.id)
         return Response({"ok": True})
 
 

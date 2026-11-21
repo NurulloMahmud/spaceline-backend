@@ -32,6 +32,18 @@ Web, normal JWT (`Authorization: Bearer <access>`):
 
 A phone's own token (one with `dsid`) is refused on all four: `403 {"code": "phone_token"}`. Only the web makes codes and unlinks.
 
+Dev console, normal JWT of a Developer department user (anyone else `403`), to link the app as any user for testing:
+
+| Method and path | Reply |
+| --- | --- |
+| `GET /api/dispatch-app/dev/users/` | `{hub: bool, users: [{id, username, first_name, last_name, email, department, is_active, device}]}`, active users first; `device` as in `device/` |
+| `POST /api/dispatch-app/dev/link-code/ {user_id}` | Same reply and errors as `link-code/`, for that user (`404 user_not_found`). Marks the user's next link as quiet (no link email, see below) |
+| `DELETE /api/dispatch-app/dev/link-code/?user_id=` | Kills that user's unused codes and the quiet mark. `{ok: true}` |
+| `GET /api/dispatch-app/dev/device/?user_id=` | That user's `{device}` |
+| `DELETE /api/dispatch-app/dev/device/?user_id=` | Unlinks that user's phone, like their own Unlink. `{ok: true}` |
+
+A phone token is refused here too. Every code and unlink is logged with both user ids.
+
 Hub, header `X-Hub-Token: <DRIVER_HUB_TOKEN>` (no JWT):
 
 | Method and path | Body | Reply |
@@ -117,6 +129,12 @@ Profile > Mobile app." (the deployment's `TIME_ZONE`). Skipped quietly without
 live device already belongs to the same `hub_workspace_id`: the hub's quiet
 reissue after a sign-in elsewhere or a logout, or a re-link on the same app
 account, is not a new link.
+
+A Dev console code sets Redis `dispatch:quietlink:<user id>` (the developer's
+id, 5 minutes). The next link of that user reads and deletes it and sends no
+email, so a developer testing the app as a dispatcher does not alarm them. The
+user's own `link-code/` clears the mark first; with Redis down the email goes
+out as usual.
 
 ## Secrets and retries
 
