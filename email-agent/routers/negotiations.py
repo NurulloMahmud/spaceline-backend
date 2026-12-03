@@ -136,6 +136,12 @@ async def list_negotiations(
     )
     pending = _pending_counts(session, [r.id for r in rows])
 
+    # Every open board tab pages through this list, so hand the connection back
+    # to the pool before waiting on the TMS: held across those calls, a busy
+    # morning used up all 30 and froze the service. The rows stay readable
+    # (expire_on_commit=False) and only their own columns are used below.
+    session.commit()
+
     driver_ids = list({r.driver_id for r in rows if r.driver_id is not None})
     dispatcher_ids = list({r.dispatcher_user_id for r in rows if r.dispatcher_user_id is not None})
     drivers = await boxtruck.get_drivers_bulk(driver_ids)
