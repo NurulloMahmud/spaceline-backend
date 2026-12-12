@@ -57,7 +57,7 @@ class ChargeProxyTests(TestCase):
         r = self.client.post(reverse("charge-card-setup"), {}, format="json")
         self.assertEqual(r.status_code, 200)
         _, kwargs = m.create_card_setup_session.call_args
-        self.assertTrue(kwargs["return_url"].endswith("/billing/cards"))
+        self.assertTrue(kwargs["return_url"].endswith("/subscriptions"))
         self.assertEqual(kwargs["email"], "ap@bobhauling.com")
         self.assertEqual(kwargs["name"], "Bob Hauling LLC")
 

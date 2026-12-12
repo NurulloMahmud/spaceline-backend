@@ -93,6 +93,31 @@ class BillingClient:
             "/v1/charges", external_user_id=eid, status=status, period=period, limit=limit
         )
 
+    def create_charge(self, eid, *, amount, currency, idempotency_key, period=None,
+                      description=None, metadata=None, email=None, name=None):
+        """One-off charge of a project-computed amount to the payer's default card.
+
+        Idempotent on ``idempotency_key``: a repeat returns the original charge and moves no
+        money. ``422 {"code": "no_card_on_file"}`` when the payer has no usable card.
+        """
+        return self._post(
+            "/v1/charges",
+            {
+                "external_user_id": eid,
+                "amount": amount,
+                "currency": currency,
+                "idempotency_key": idempotency_key,
+                "period": period,
+                "description": description,
+                "metadata": metadata or {},
+                "email": email,
+                "name": name,
+            },
+        )
+
+    def get_charge(self, charge_id):
+        return self._get(f"/v1/charges/{charge_id}")
+
     # -- cards ----------------------------------------------------------
 
     def list_cards(self, eid):

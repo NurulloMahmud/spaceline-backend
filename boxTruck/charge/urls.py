@@ -10,6 +10,8 @@ from .views import (
     SummaryView,
     TransactionsView,
     UpcomingView,
+    UsageLoadsView,
+    UsageView,
 )
 
 urlpatterns = [
@@ -17,6 +19,8 @@ urlpatterns = [
     path("upcoming/", UpcomingView.as_view(), name="charge-upcoming"),
     path("transactions/", TransactionsView.as_view(), name="charge-transactions"),
     path("recurring/", RecurringView.as_view(), name="charge-recurring"),
+    path("usage/", UsageView.as_view(), name="charge-usage"),
+    path("usage/loads/", UsageLoadsView.as_view(), name="charge-usage-loads"),
     path("cards/", CardsView.as_view(), name="charge-cards"),
     path("cards/setup/", CardSetupView.as_view(), name="charge-card-setup"),
     path("cards/setup/<uuid:session_id>/", CardSetupStatusView.as_view(), name="charge-card-setup-status"),

@@ -20,3 +20,10 @@ class TransactionQuerySerializer(serializers.Serializer):
     period = serializers.RegexField(r"^\d{4}-\d{2}$", required=False)
     limit = serializers.IntegerField(min_value=1, max_value=200, required=False, default=50)
     offset = serializers.IntegerField(min_value=0, required=False, default=0)
+
+
+class UsageLoadsQuerySerializer(serializers.Serializer):
+    period = serializers.RegexField(r"^\d{4}-(0[1-9]|1[0-2])$")
+    group = serializers.ChoiceField(choices=["billable", "rejected", "tonu", "all"], required=False, default="billable")
+    limit = serializers.IntegerField(min_value=1, max_value=200, required=False, default=50)
+    offset = serializers.IntegerField(min_value=0, required=False, default=0)

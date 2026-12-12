@@ -329,10 +329,23 @@ DISPATCH_REDIS_URL = config('DISPATCH_REDIS_URL', default='redis://localhost:637
 BILLING_BASE_URL = config('BILLING_BASE_URL', default='https://billing.nahl-group.com/api')
 BILLING_API_KEY = config('BILLING_API_KEY', default='')
 # where Stripe returns the user after adding a card, when the frontend doesn't pass its own.
+# /subscriptions is the page that polls the card setup status after the redirect.
 BILLING_CARD_RETURN_URL = config(
     'BILLING_CARD_RETURN_URL',
-    default=config('FRONTEND_URL', default='http://localhost:5173/').rstrip('/') + '/billing/cards',
+    default=config('FRONTEND_URL', default='http://localhost:5173/').rstrip('/') + '/subscriptions',
 )
+
+# monthly usage bill: base fee + fee per load created that month (all statuses but Rejected),
+# charged on CHARGE_DAY of the next month from CHARGE_HOUR (billing timezone), one card attempt
+# a day for MAX_ATTEMPTS days. Months before START_PERIOD are never billed. Amounts in cents.
+USAGE_BILLING_START_PERIOD = config('USAGE_BILLING_START_PERIOD', default='2026-11')
+USAGE_BILLING_BASE_CENTS = config('USAGE_BILLING_BASE_CENTS', default=30000, cast=int)
+USAGE_BILLING_PER_LOAD_CENTS = config('USAGE_BILLING_PER_LOAD_CENTS', default=100, cast=int)
+USAGE_BILLING_CURRENCY = 'usd'
+USAGE_BILLING_TZ = 'America/Chicago'
+USAGE_BILLING_CHARGE_DAY = 3
+USAGE_BILLING_CHARGE_HOUR = 6
+USAGE_BILLING_MAX_ATTEMPTS = 4  # the 3rd, then a retry on each of the 4th, 5th and 6th
 
 
 # Django's default logging writes to the console only while DEBUG is on, so with
