@@ -1,7 +1,8 @@
 from typing import Any
 
 from django.core.files.base import ContentFile
-from django.db.models import Q
+from django.db.models import Count, IntegerField, OuterRef, Q, QuerySet, Subquery
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 from rest_framework import serializers
 
@@ -479,9 +480,26 @@ class DriverListSerializer(serializers.ModelSerializer):
         return driver_has_records(obj)
 
     def get_docs_count(self, obj):
+        if hasattr(obj, "docs_total"):
+            return obj.docs_total
         company = obj.driver_company
         docs_count = company.companyfile_set.count() if company else 0
         return docs_count
+
+
+def with_docs_count(qs: QuerySet[Driver]) -> QuerySet[Driver]:
+    """Annotates `docs_total`, the files of the driver's company, which
+    DriverListSerializer shows as docs_count. Counted in the list query itself:
+    read per row it cost two queries a driver (about 320 for the board's list
+    of active drivers)."""
+    files = (
+        CompanyFile.objects.filter(company_id=OuterRef("driver_company_id"))
+        .order_by()
+        .values("company_id")
+        .annotate(n=Count("id"))
+        .values("n")
+    )
+    return qs.annotate(docs_total=Coalesce(Subquery(files, output_field=IntegerField()), 0))
 
 
 def _person(driver: Driver | None) -> dict[str, Any] | None:

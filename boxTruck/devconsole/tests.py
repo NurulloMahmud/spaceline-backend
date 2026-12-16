@@ -125,6 +125,8 @@ class ParseTests(LogFixtureMixin, SimpleTestCase):
         t = self.ago(minutes=3)
         self.write('hub', (
             f'{stamp(t, "slash")} POST /t/v1/drivers/lookup\n'
+            f'{stamp(t, "slash")} GET /error.log\n'
+            f'{stamp(t, "slash")} GET /logs/errors.log\n'
             f'{stamp(t, "slash")} carrier sync failed: 502 bad gateway\n'
         ))
         e = logs.collect('hub', '', 24, 200)['entries']

@@ -57,6 +57,9 @@ PY_RE = re.compile(
 )
 GO_RE = re.compile(r'^(\d{4})/(\d\d)/(\d\d) (\d\d:\d\d:\d\d) (.*)$')
 GO_ERROR_RE = re.compile(r'failed|error|panic', re.IGNORECASE)
+# The driver hub's request line: method and path, nothing about the outcome. Bots probing
+# for /error.log or /errors.log put the word in the path, which is not an error of ours.
+GO_REQUEST_RE = re.compile(r'^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|CONNECT|TRACE) /\S*$')
 # A Python warning printed to stderr, and the source line under it.
 PY_WARNING_RE = re.compile(r'^\S+\.py:\d+: \w*Warning: ')
 # Old Django error banners with no timestamp.
@@ -229,6 +232,8 @@ def parse(text: str, fmt: str):
                 msg = m.group(5)
                 if '\x1b[' in msg or '[rows:' in msg:
                     level = None  # gorm SQL echo
+                elif GO_REQUEST_RE.match(msg):
+                    level = 'INFO'
                 elif GO_ERROR_RE.search(msg):
                     level = 'ERROR'
                 else:

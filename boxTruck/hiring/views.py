@@ -78,6 +78,7 @@ from .serializers import (
     VehicleHistoryViewSerializer,
     VehicleHistoryWriteSerializer,
     VehicleViewSerializer,
+    with_docs_count,
     VehicleWriteSerializer,
     TrackingDriverSerializer,
     DriverCompanyViewSerializer,
@@ -703,7 +704,8 @@ class DriverListView(generics.ListAPIView):
             qs = qs.order_by(sort)
         else:
             qs = qs.order_by("-created_at")
-        return hiring_board.with_records(qs).select_related("status", "manager")
+        qs = hiring_board.with_records(qs).select_related("status", "manager")
+        return with_docs_count(qs)
 
 
 class DriverCompanyModalView(views.APIView):
@@ -1718,7 +1720,10 @@ class VehicleDropdownView(generics.ListAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return Vehicle.objects.all()
+        # Every board tab asks for this list; without the joins each truck cost
+        # two more queries (about 340 a call), which filled the API's threads
+        # whenever a dispatcher reopened several tabs at once.
+        return Vehicle.objects.select_related("driver", "second_driver")
 
     def get_serializer_context(self):
         context = super().get_serializer_context()
